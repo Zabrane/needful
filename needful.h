@@ -1,6 +1,6 @@
 /*
 **  file: %needful.h
-**  summary: "Needful: Safer C without changing your C"
+**  summary: "Needful: Stricter C checks without changing your C"
 **  homepage: https://needful.metaeducation.com
 **
 ******************************************************************************
@@ -16,161 +16,432 @@
 ** Needful is a single-header library that adds typed options, typed results,
 ** visible casts, and compile-time intent checks to C.
 **
-** In plain C it stays a no-op; in enhanced builds it catches real mistakes.
-**
-** The key trick: every Needful construct compiles as a transparent macro
-** in C.  But add the enhanced support files, `#define NEEDFUL_CPP_ENHANCED 1`,
+** The key trick: every Needful construct compiles as a transparent macro in C.
+** But add companion needful-enhanced/ files, `#define NEEDFUL_CPP_ENHANCED 1`,
 ** and rebuild as C++.  The same macros light up with compile-time enforcement
-** that catches real bugs.
+** that catches real bugs.  For example:
 **
-** Your C code stays C.  The C++ compiler just *checks* it harder.
+**     Option(Foo*) Find_Foo(int id);      // in C, Option(Foo*) IS just `Foo*`
+**
+**     Foo* foo = Find_Foo(id);            // enhanced C++: compile error
+**
+**     Option(Foo*) foo = Find_Foo(id);    // ok
+**     if (foo)
+**         Use_Foo(unwrap foo);            // ok, and null-checked
+**
+** (Those short names are opt-in, see step 2 below.  Out of the box, they're
+** `NeedfulOption(Foo*)` and `needful_unwrap`: every name has `needful` in it,
+** bar a `nullptr` for pre-C23 C that NEEDFUL_NO_NULLPTR_SHIM turns off.)
+**
+** Your C code stays C.  A C++ compiler can just *check* it harder.
 **
 ****[[ WHAT YOU GET ]]*********************************************************
 **
-**   Need(T)       Marks a value as *required* non-null/non-zero.  Blocks
-**                 boolean coercion: `if (ptr)` on a Need(T) is a compile
-**                 error--null-checking a guarantee signals a logic bug.
+**   Need(T)       Marks a value *required* (non-null/non-zero), so `if (ptr)`
+**                 on one is a compile error: checking a guarantee is a bug.
 **
-**   Option(T)     Rust-like optional using T's falsey state as the sentinel.
-**                 Same size as T--no extra bool!  `unwrap` extracts with a
-**                 null-check panic; `opt` skips it (unsafe).  C++ enforces
-**                 that Option(T) can't silently pass as a plain T.
+**   Option(T)     Rust-like optional using T's falsey state as the sentinel--
+**                 same size as T, no extra bool!  Can't pass as a plain T:
+**                 extract with `unwrap` (null-checked) or `opt` (unchecked).
 **
-**   Fallible(T)   Like Option(T) but "nodiscard": the compiler warns if you
-**                 ignore the falsey/zero state.
+**   Fallible(T)   An Option(T) you can't drop on the floor.  Discharge it
+**                 with `return_if_none`, `abort_if_none`, etc.: say which.
 **
-**   Result(T)     Multiplexed error + return value, like Rust's Result<T,E>.
-**                 `return_if_failed` auto-propagates, `catch_if_failed`
-**                 catches with scoped error variables, and `else` attaches
-**                 naturally:
+**   Status(T)     A zero-means-okay return code.  Must be looked at, and
+**                 has no truth value: say `is_okay(...)`, not `if (rc)`.
 **
-**                     #define except  needful_catch_if_failed
+**   Result(T)     Error + return value, like Rust's Result<T,E>, in plain C.
+**                 `return_if_failed` propagates; `catch_if_failed` scopes a
+**                 catch variable (and works with `else`).
 **
-**                     int x = Risky_Call(arg) except (Error* e) {
-**                         printf("caught: %s\n", e->message);
-**                     } else {
-**                         printf("success!\n");
-**                     }
+**   Sink(T)       Output parameters, type-checked *backwards* from inputs.
+**   Init(T)       Sink(T) scrambles the slot in debug builds, so reading
+**   Contra(T)     before writing crashes; Init(T) promises to fill it all;
+**                 Contra(T) never scrambles (for in/out parameters).
 **
-**                 (yes, it's standard C! `except` is a macro that expands
-**                 into a for() loop that can scope the declaration)
+**   cast()        Visible, hookable casts (cast, raw_cast, m_cast, i_cast...)
+**                 replacing C's invisible parenthesized ones.
 **
-**   unreachable   Macro that gives the compiler hints ondivergent code paths,
-**                 but also encodes a return from the containing function,
-**                 which works polymophically across many return types.
+**   nocast        Restores C's implicit conversions (void* from malloc(), int
+**                 to enum) in C++, so "just compile my C as C++" survives
+**                 contact with an actual codebase.
 **
-**   cast()        A family of visible, hookable casts (cast, raw_cast,
-**                 m_cast, i_cast, ...) that replace C's invisible
-**                 parenthesized casts.  Can run debug-build validation
-**                 hooks--even on raw pointer casts.
+**   Comments      `possibly()`, `dont()`, `unnecessary()`... compile-check
+**                 what they wrap, so renaming a variable breaks a stale
+**                 comment.  The cheapest thing here to adopt: no type changes.
 **
-**   Sink(T)       Marks output parameters with contravariant type safety.
-**   Init(T)       Contravariant output + corruption scrambling in debug.
+**   known(T,expr) Compile-time type assertion for use *inside macros*.  Zero
+**                 cost even in debug builds--no function template overhead.
 **
-**   known(T,expr) Compile-time type assertion inside macros.  Zero cost,
-**                 even in debug builds--no function template overhead.
-**
-**   Comments      `possibly()`, `dont()`, `heeded()`, `unnecessary()`...
-**                 annotations that document intent AND compile-check the
-**                 expressions they wrap, keeping comments up-to-date.
+** Plus the usual portability shims a C project ends up writing anyway:
+** `unreachable`, `dead_end`, STATIC_ASSERT(), USED()/UNUSED(), NODISCARD,
+** and ALWAYS_INLINE.  They live in PART 2, below the vocabulary.
 **
 ****[[ GETTING STARTED ]]*****************************************************
 **
 **   1. Drop `needful.h` into your project.  #include it.  Done.
-**      That is the default mode: single-header, no companion files, no build
-**      system changes.
+**      Default mode is single-header: no companion files or build changes.
 **
-**   2. If you want the extra C++ checks, put needful-enhanced/ next to
-**      needful.h.  That companion tree can stay out of your main repository
-**      if you prefer--for example by cloning it locally and listing it in
-**      .gitignore:
+**   2. For `xxx` aliases of the `needful_xxx` names, define
+**      NEEDFUL_DEFINE_ALL_SHORTHANDS to 1 (or per-group NEEDFUL_*_SHORTHANDS)
+**      before including `needful.h`.
+**
+**   3. For the extra C++ checks, put needful-enhanced/ next to needful.h (it
+**      can stay out of your repository, e.g. a local clone):
 **
 **      https://github.com/metaeducation/needful-enhanced
 **
-**      Then `#define NEEDFUL_CPP_ENHANCED 1` and build as C++11 (or even
-**      better, C++17!)  Same source, stricter checking: type mismatches
-**      become compile errors.
+**      Then define NEEDFUL_CPP_ENHANCED to 1 and build as C++11+.  Same
+**      source, stricter checking.  Use `-Werror` / `/WX` there: must-use
+**      diagnostics (Fallible/Result) are otherwise only warnings.
 **
-**   3. You can run both build modes in CI: the C build for production,
-**      the C++ build to catch bugs.  No code changes needed between them.
+**   4. CI can run both modes: C for production, C++ for stronger checks.
+**      But don't link enhanced and plain objects together: the wrappers
+**      change the ABI (e.g. how MSVC returns them).  /setup#abi
 **
-** The C definitions in this file are intentionally written out in full so
-** you can see how simple they are.  (Conditional code on `#ifdef __cplusplus`
-** is only used when *absolutely necessary* in needful.h; C++ variations are
-** done with `#undef` and then re-`#define`-ing.)  This helps you see that
-** adding Needful to a C project is a low-impact proposition: one file,
-** no dependencies, no magic.
+** The C definitions below are written out in full so you can see how simple
+** they are.  (`#ifdef __cplusplus` is used only where *unavoidable*; C++
+** variations are done by `#undef` and re-`#define` from the companion tree.)
+** Adding Needful to a C project is one file, no dependencies, no magic.
 **
-****[[ NOTES ]]***************************************************************
+****[[ BEFORE YOU INCLUDE ]]**************************************************
 **
-** A. Needful globally disables `-Wint-conversion` in C mode.  This is needed
-**    because `fail(...)` and `none` expand to comma expressions, and the
-**    comma operator strips the "null pointer constant" status of 0, causing
-**    GCC/Clang to warn on every `return fail(...)` in pointer-returning
-**    functions.  The C++ enhanced build catches any real type mistakes.
-**
-**    See: https://needful.metaeducation.com/faq#int-conversion-warning
-**
-**    To restore the warning, set `#define NEEDFUL_DISABLE_INT_WARNING 0`.
-**
-** B. Needful's runtime invariant checks route through `NEEDFUL_ASSERT(expr)`.
-**    If you don't define it, Needful includes `<assert.h>` and defaults it to
-**    the platform `assert()`.  Projects that need debugger-friendlier
-**    behavior can define `NEEDFUL_ASSERT(expr)` before including needful.h,
-**    or include their own assert replacement header first.
+** [A] Override NEEDFUL_ASSERT_HOOK(expr, text) or NEEDFUL_ABORT_HOOK() before
+**     including to customize failure reporting.  The defaults use <assert.h>
+**     and <stdlib.h>.  (The NEEDFUL_CPP_ENHANCED version of NEEDFUL_ASSERT
+**     ensures you don't pass a C string literal accidentally w/o negation.)
 */
 
 #ifndef NEEDFUL_H_INCLUDED  /* "include guard" allows multiple #includes */
 #define NEEDFUL_H_INCLUDED
 
-#if !defined(NEEDFUL_DISABLE_INT_WARNING) || NEEDFUL_DISABLE_INT_WARNING
-  #if !defined(__cplusplus) && (defined(__GNUC__) || defined(__clang__))
-    #pragma GCC diagnostic ignored "-Wint-conversion"  /* See [A] above */
-  #endif
+#if !defined(NEEDFUL_ASSERT_HOOK)  /* See [A] above */
+    #include <assert.h>
+    #define NEEDFUL_ASSERT_HOOK(expr,text)  assert(expr)
+#endif
+#define NEEDFUL_ASSERT(expr)     NEEDFUL_ASSERT_HOOK((expr), #expr)
+#define NEEDFUL_ASSERT_MSG(msg)  NEEDFUL_ASSERT_HOOK(!(msg), #msg)
+
+#if !defined(NEEDFUL_ABORT_HOOK)  /* See [A] above */
+    #include <stdlib.h>
+    #define NEEDFUL_ABORT_HOOK()  abort()
 #endif
 
-#if !defined(NEEDFUL_ASSERT)  /* See [B] above */
-    #include <assert.h>
-    #define NEEDFUL_ASSERT(expr)  assert(expr)
-#endif
+
+/*****************************************************************************
+**
+**  PART 1: THE VOCABULARY (CONSTRUCTS YOU USE IN YOUR OWN CODE)
+**
+*****************************************************************************/
 
 
 /***[[ Need(T): REQUIRED NON-NULL/NON-ZERO, BOOL-COERCION BLOCKED ]]*********
 **
 ** Docs: https://needful.metaeducation.com/need
 **
-** Need(T) marks a pointer or value as guaranteed non-null/non-zero.  The
-** core benefit: in NEEDFUL_CPP_ENHANCED builds, testing a Need(T) in a
-** boolean context is a compile error.  Null-checking something known
-** non-null reveals a misunderstanding in the surrounding code:
-**
-**    int value = 1020;
-**    Need(int*) ptr = &value;
-**
-**    printf("%d\n", *ptr);  // safe to dereference, can't be null
-**
-**    if (ptr) { ... }  // ** COMPILE ERROR in C++ builds!
+** Marks a pointer or value as guaranteed non-null/non-zero.  In enhanced C++
+** builds, testing a Need(T) in a boolean context is a compile error.  It
+** converts to T implicitly; `needed` extracts explicitly, and errors on an
+** Option(T) (useful in macros that must reject optional types).
 */
 
 #define NeedfulNeed(T)  T
-#define needful_unwrap  /* no-op in C build */
-#define needful_needed  /* no-op in C build */
+#define needful_needed  /* no-op in C build; Need(T) only, errors on Option */
+
+
+/***[[ Option(T): EXPLICITLY DISENGAGE-ABLE TYPE ]]***************************
+**
+** Docs: https://needful.metaeducation.com/option
+**
+** A lightweight maybe-value in the vein of `std::optional` or Rust's `Option`
+** using T's falsey state as disengaged.  In enhanced C++ builds, Option(T)
+** does not silently coerce to T; use `unwrap` (checked) or `opt` (unchecked).
+*/
+
+typedef enum {
+    NEEDFUL_NONE_ENUM_0 = 0
+} NeedfulNoneEnum;
+
+#define NeedfulNone  NeedfulNoneEnum  /* unique type if C++ enhanced */
+#define needful_none  needful_nocast_0  /* unique type if C++ enhanced */
+
+#define NeedfulOption(T)  T
+
+#define needful_unwrap  /* no-op in C build; Option(T) only, errors on Need */
+#define needful_opt  /* no-op in C build */
+
+#define needful_postfix_extract_option  /* no-op in C build */
+
+
+/****[[ Fallible(T): LIKE Option(T) BUT RESULT MUST BE USED ]]****************
+**
+** Docs: https://needful.metaeducation.com/fallible
+**
+** An Option(T) whose absence means *failure*, so it must be handled (like
+** Rust's #[must_use]).  Discharge it with the macros below, or assert it:
+**
+**     char* buf = infallible Try_Allocate(size);  // asserts in debug
+**
+** Option(T) converts implicitly to Fallible(T); `opt` gives back the raw T.
+** FallibleVar(T) is the same type for non-return positions (the must-use
+** annotation is only legal on return types).  Enforcement varies by
+** compiler: /fallible#enforcement
+*/
+
+#if !defined(NEEDFUL_PRECPP17_NODISCARD)
+    #define NEEDFUL_PRECPP17_NODISCARD  0  /* [[nodiscard]] below C++17 */
+#endif
+
+/* The only diagnostic Needful ever touches: opt-in, C++-only, and unpopped
+** as the attribute is emitted at callsites (pragmas can't ride in macros).
+*/
+#if NEEDFUL_PRECPP17_NODISCARD && defined(__cplusplus) \
+        && __cplusplus < 201703L && !defined(_MSC_VER)  /* MSVC is quiet */
+  #if defined(__clang__)
+    #pragma clang diagnostic ignored "-Wc++17-extensions"
+  #elif defined(__GNUC__)
+    #pragma GCC diagnostic ignored "-Wc++17-extensions"
+  #endif
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+    #define NEEDFUL_MUSTUSE  __attribute__((warn_unused_result))
+#elif defined(__cplusplus) && __cplusplus >= 201703L
+    #define NEEDFUL_MUSTUSE  [[nodiscard]]  /* `static` is fine in C++ */
+#elif defined(_MSC_VER) && defined(_MSVC_LANG) && _MSVC_LANG >= 201703L
+    #define NEEDFUL_MUSTUSE  [[nodiscard]]  /* MSVC w/o /Zc:__cplusplus */
+#elif NEEDFUL_PRECPP17_NODISCARD && defined(__cplusplus)
+    #define NEEDFUL_MUSTUSE  [[nodiscard]]  /* opt-in, C++11/14 */
+#elif defined(NEEDFUL_FALLIBLE_C23_MUSTUSE) && NEEDFUL_FALLIBLE_C23_MUSTUSE
+    #define NEEDFUL_MUSTUSE  [[nodiscard]]  /* opt-in: breaks `static` */
+#else
+    #define NEEDFUL_MUSTUSE  /* no spelling available in this configuration */
+#endif
+
+#define NeedfulFallible(T)     NEEDFUL_MUSTUSE T  /* return position only */
+#define NeedfulFallibleVar(T)  T  /* locals, parameters, members, typedefs */
+
+#define needful_infallible  /* no-op in C build */
+
+
+/****[[ NONE-REACTIVE MACROS: THE Fallible(T) DISCHARGE VOCABULARY ]]*********
+**
+** Docs: https://needful.metaeducation.com/fallible#discharge-vocabulary
+**
+** Handle an optional value's `none` state. These also discharge Fallible(T)'s
+** must-use obligation and parallel the Result(T) vocabulary:
+**
+**     propagate it        return_if_failed     return_if_none
+**     die on it           panic_if_failed      abort_if_none
+**     assert impossible   assert_not_failed    assert_not_none
+**     ignore it           extract_failure      tolerate_none
+**
+** The pairs are not interchangeable: one tests the error state, the other
+** the value, so the wrong one silently does nothing.
+** (Why they can't merge:  /faq#result-fallible-unification)
+*/
+
+#define needful_is_none(_expr_) /* doubled parens: callers pass assignments */ \
+    (((_expr_ needful_postfix_extract_option)) == needful_none)
+
+#define needful_return_if_none(_expr_) \
+    do { if (needful_is_none(_expr_)) { return needful_none; } } while (0)
+
+#define needful_abort_if_none(_expr_) \
+    do { if (needful_is_none(_expr_)) { NEEDFUL_ABORT_HOOK(); } } while (0)
+
+/* NDEBUG compiles asserts away, so _expr_ is evaluated into a local instead of
+** sitting inside NEEDFUL_ASSERT()--callers write assignments in it.
+*/
+#define needful_assert_not_none(_expr_) do { \
+    int _needful_was_none_ = needful_is_none(_expr_) ? 1 : 0; \
+    NEEDFUL_ASSERT(! _needful_was_none_); \
+    NEEDFUL_UNUSED(_needful_was_none_); \
+} while (0)
+
+#define needful_tolerate_none(_expr_) \
+    NEEDFUL_USED(needful_is_none(_expr_))
+
+
+/****[[ Status(T): ZERO MEANS OKAY, AND THE CODE MUST BE LOOKED AT ]]**********
+**
+** Docs: https://needful.metaeducation.com/status
+**
+** For the convention of returning 0 on success and some other code if not.
+** It must be used, like a Fallible(T).  But zero is the *good* state here
+** and the bad one there, so the two don't mix: no `none`, and its own words.
+**
+**     Status(int) Flush(Buffer* b) { if (b->broken) return E_IO; return okay; }
+**
+**     return_if_not_okay (int, Flush(b));  // returns Flush's code if not 0
+**
+** Checked builds give it no truth value: `if (Flush(b))` reads as "if it
+** worked" but means "if it didn't", so it's an error.  Say is_okay(...).
+** status_code(...) gets the raw code, e.g. for a switch().
+*/
+
+#define NeedfulStatus(T)     NEEDFUL_MUSTUSE T  /* return position only */
+#define NeedfulStatusVar(T)  T  /* locals, parameters, members, typedefs */
+
+#define needful_okay  needful_nocast_0  /* unique type if C++ enhanced */
+
+#define needful_is_okay(_expr_)      ((_expr_) == 0)
+#define needful_status_code(_expr_)  (_expr_)
+
+#define needful_return_if_not_okay(T,_expr_) /* T: the code's type */ \
+    do { NeedfulStatusVar(T) _needful_status_ = (_expr_); \
+        if (! needful_is_okay(_needful_status_)) { return _needful_status_; } \
+    } while (0)
+
+#define needful_abort_if_not_okay(_expr_) \
+    do { if (! needful_is_okay(_expr_)) { NEEDFUL_ABORT_HOOK(); } } while (0)
+
+#define needful_assert_okay(_expr_) do { /* _expr_ runs even under NDEBUG */ \
+    int _needful_was_okay_ = needful_is_okay(_expr_) ? 1 : 0; \
+    NEEDFUL_ASSERT(_needful_was_okay_); \
+    NEEDFUL_UNUSED(_needful_was_okay_); \
+} while (0)
+
+#define needful_tolerate_not_okay(_expr_) \
+    NEEDFUL_USED(needful_is_okay(_expr_))
+
+
+/****[[ Result(T): MULTIPLEXED ERROR AND RETURN RESULT ]]*********************
+**
+** Docs: https://needful.metaeducation.com/result
+**
+** Error propagation like Rust's `Result<T,E>`, in plain C (no exceptions or
+** setjmp/longjmp).  return_if_failed() propagates; catch_if_failed() scopes
+** a catch variable.  A dropped failure can survive into the next call when
+** assertions are disabled.  /result#dropped-result
+**
+** Your project supplies the failure storage, as four hooks:
+**
+**     Needful_Get_Failure()             is a failure pending?
+**     Needful_Set_Failure(error)        record one
+**     Needful_Test_And_Clear_Failure()  take it, leaving none pending
+**     Needful_Panic_Abruptly(error)     report it and do not come back
+**
+** Or use `needful-result-hooks-{singlethreaded,threadlocal}.h/.c` from
+** https://github.com/metaeducation/needful.
+*/
+
+#define NeedfulResult(T)  T
+
+#define NEEDFUL_RESULT_0  needful_nocast_0  /* unique type if C++ enhanced */
+
+#define Needful_Assert_Not_Failing() /* derived, so honors NEEDFUL_ASSERT */ \
+    NEEDFUL_ASSERT(! Needful_Get_Failure())
+
+/* Failing is a STATEMENT; there's deliberately no expression form (see
+** /result#no-make-failure before writing one).
+*/
+#define NEEDFUL_RETURN_FAIL_WITH(_value_, ...) do { \
+    Needful_Assert_Not_Failing(); \
+    Needful_Set_Failure(__VA_ARGS__); \
+    return _value_; \
+} while (0)
+
+#define needful_return_fail(...) \
+    NEEDFUL_RETURN_FAIL_WITH(NEEDFUL_RESULT_0, __VA_ARGS__)
+
+#define needful_return_fail_struct(T, ...) \
+    NEEDFUL_RETURN_FAIL_WITH((T)needful_struct_0, __VA_ARGS__)
+
+#define needful_panic(...) do { \
+    Needful_Assert_Not_Failing(); \
+    Needful_Panic_Abruptly(__VA_ARGS__); \
+} while (0)
+
+#define needful_postfix_extract_result  /* no-op in C build */
+
+#define NEEDFUL_RETURN_IF_FAILED_WITH(_value_, ...) \
+    NEEDFUL_SCOPE_GUARD; \
+    Needful_Assert_Not_Failing(); \
+    __VA_ARGS__  needful_postfix_extract_result; \
+    if (Needful_Get_Failure()) { \
+        return _value_; \
+    } NEEDFUL_NOOP  /* force require semicolon at callsite */
+
+#define needful_return_if_failed(_stmt_) \
+    NEEDFUL_RETURN_IF_FAILED_WITH(NEEDFUL_RESULT_0, _stmt_)
+
+#define needful_return_if_failed_struct(T, _stmt_) \
+    NEEDFUL_RETURN_IF_FAILED_WITH((T)needful_struct_0, _stmt_)
+
+#define needful_panic_if_failed(_stmt_) /* reports the error, not abort() */ \
+    NEEDFUL_SCOPE_GUARD; \
+    Needful_Assert_Not_Failing(); \
+    _stmt_ needful_postfix_extract_result; \
+    if (Needful_Get_Failure()) { \
+        Needful_Panic_Abruptly(Needful_Test_And_Clear_Failure()); \
+        needful_builtin_unreachable; \
+    } NEEDFUL_NOOP  /* force require semicolon at callsite */
+
+#define needful_assert_not_failed(_stmt_) \
+    NEEDFUL_SCOPE_GUARD; \
+    Needful_Assert_Not_Failing(); \
+    _stmt_ needful_postfix_extract_result; \
+    Needful_Assert_Not_Failing()
+
+/* Brace any enclosing branch or loop whose body uses this macro, as caller's
+** statement ends at the first semicolon.  /result#catch-needs-braces
+**
+** The `for` scopes the declaration and runs once on failure.  Being a loop,
+** `break` or `continue` in the handler exit *it*, and not any loop of yours
+** enclosing it: use `goto` or `return`.  /result#catch-is-a-loop
+*/
+#define needful_catch_if_failed(_decl_) \
+    /* _stmt_ */ needful_postfix_extract_result; /* v-- see docs RE:_once_ */ \
+    for (_decl_ = Needful_Get_Failure(), \
+            *_needful_slot_ = NEEDFUL_NULLPTR, \
+            **_needful_once_ = NEEDFUL_NULLPTR; \
+            !_needful_once_ \
+                && (_needful_once_ = &_needful_slot_, \
+                    Needful_Test_And_Clear_Failure()); ) \
+        /* {body} implicitly picked up after macro by for, decl is scoped */
+
+#define needful_extract_failure(_expr_) \
+    (Needful_Assert_Not_Failing(), _expr_ needful_postfix_extract_result, \
+        Needful_Test_And_Clear_Failure())
+
+
+/****[[ Sink(T) / Init(T) / Contra(T): FUNCTION OUTPUT PARAMETERS ]]*********
+**
+** Docs: https://needful.metaeducation.com/contra
+**
+** Pointer output parameters.  Enhanced builds check the type rule *backwards*:
+** a function writing Base bits may be handed a Derived slot, not vice versa.
+** They differ in what happens to the slot's prior contents:
+**
+**     Sink(T)     scrambled in debug builds (with corruptions enabled)
+**     Init(T)     not scrambled; promises to fill every field itself
+**     Contra(T)   never scrambled, under any setting (for in/out params)
+**
+** Exact(T) is the escape hatch: precisely T, with no variance either way.
+*/
+
+#define NeedfulSink(T)  T *
+#define NeedfulInit(T)  T *
+
+#define NeedfulContra(T)  T *
+#define NeedfulExact(T)  T  /* precise type */
 
 
 /****[[ nocast: IMPLICIT COERCION FOR C/C++ COMPATIBILITY ]]*****************
 **
 ** Docs: https://needful.metaeducation.com/nocast
 **
-** Bridges C's implicit void* and enum coercions into C++ builds:
+** Restores C's implicit void* and integer-to-enum conversions in C++:
 **
 **     SomeType* ptr = nocast malloc(sizeof(SomeType));  // works in C++...
 **     SomeEnum  e   = nocast some_int_value;            // ...as does this!
 **
-** Empty macro in C.  In C++, generates a proxy object using `operator+` to
-** implicitly trigger the correct static_cast (or C-cast for deep pointers).
+** Empty in C; in C++, a proxy restores those conversions. Details:
+** /nocast and /precedence.
 **/
 
-#if !defined(__cplusplus)  // need C++ mechanics even w/o NEEDFUL_CPP_ENHANCED
+#if !defined(__cplusplus)  /* need C++ variant even w/o NEEDFUL_CPP_ENHANCED */
     #define needful_nocast
 #else
     #include <type_traits>
@@ -179,8 +450,8 @@
     struct NocastMaker {};
 
     template<
-        class To, class From,  // `From` pass-by-value, (no remove_reference)
-        bool IntToPtr =  /* only one case needs special handling [1] */
+        class To, class From,  /* `From` pass-by-value (no remove_reference) */
+        bool IntToPtr =  /* only one case needs special handling */
             std::is_pointer<To>::value && std::is_integral<From>::value
     >
     struct NocastConvert {
@@ -189,14 +460,28 @@
 
     template<class To, class From>
     struct NocastConvert<To, From, /*IntToPtr*/ true> {
-        static To Do_Conversion(From) { return static_cast<To>(nullptr); }
+        static To Do_Conversion(From f) {  /* C keeps f's value: only 0 ok */
+            NEEDFUL_ASSERT(f == 0);
+            static_cast<void>(f);
+            return static_cast<To>(nullptr);
+        }
     };
 
     template<class To, class From>  /* pointer-to-pointer via C-style */
     struct NocastConvert<To*, From*, /*IntToPtr*/ false> {
-        static To* Do_Conversion(From* f) { return (To*)(f); }
+        static To* Do_Conversion(From* f) {
+            static_assert(
+                std::is_const<To>::value || !std::is_const<From>::value,
+                "nocast won't cast away const (C warns, too): use m_cast()"
+            );
+            return (To*)(f);
+        }
     };
 
+  #if defined(_MSC_VER)  /* aggregate, so no ctor: /setup#c4623 */
+    #pragma warning(push)
+    #pragma warning(disable: 4623)  /* "default ctor implicitly deleted" */
+  #endif
     template<class From>
     struct NocastHolder {
         From f;
@@ -206,14 +491,17 @@
             return NocastConvert<To, From>::Do_Conversion(f);
         }
     };
+  #if defined(_MSC_VER)
+    #pragma warning(pop)
+  #endif
 
-    template<class T>  /* `+` for lower precedence than `%` for Result(T)  */
-    inline NocastHolder<T> operator+(NocastMaker, T v) { return { v }; }
+    template<class T>  /* `*` is lower precedence than Result(T) `->*` */
+    inline NocastHolder<T> operator*(NocastMaker, T v) { return { v }; }
 
     constexpr NocastMaker g_nocast_maker{};
   }
 
-    #define needful_nocast  needful::g_nocast_maker +
+    #define needful_nocast  needful::g_nocast_maker *
 #endif
 
 
@@ -221,15 +509,13 @@
 **
 ** Docs: https://needful.metaeducation.com/nocast#needful_nocast_0
 **
-** `nocast_0` has the same meaning as `nocast 0` but just compiles faster.
-** It is required for macros used with Option(T) and Result(T) when compiled
-** in C++ environments w/o enabling the NEEDFUL_CPP_ENHANCED files.
-**
-** (These also have general utility in any code that targets both C and C++!)
+** `nocast_0` means `nocast 0` but compiles faster.  Option(T)/Result(T)
+** macros need it in C++ without the enhanced files, where its comparison
+** operators keep `x == none` working.
 **/
 
 #if !defined(__cplusplus)
-    #define needful_nocast_0    0    /* may need warning disablement [A] */
+    #define needful_nocast_0    0    /* a genuine null pointer constant */
     #define needful_struct_0  { 0 }  /* {} works only in C23 or later... */
     #define needful_array_0   { 0 }
 
@@ -265,6 +551,22 @@
             return T{};  /* zero-initialization not guaranteed */
         }
     };
+
+    template<class T>  /* see comparison note above */
+    constexpr auto operator==(const T& v, Nocast0Struct) -> decltype(! v)
+      { return ! v; }
+
+    template<class T>
+    constexpr auto operator==(Nocast0Struct, const T& v) -> decltype(! v)
+      { return ! v; }
+
+    template<class T>
+    constexpr auto operator!=(const T& v, Nocast0Struct) -> decltype(!! v)
+      { return !! v; }
+
+    template<class T>
+    constexpr auto operator!=(Nocast0Struct, const T& v) -> decltype(!! v)
+      { return !! v; }
   }
 
     #define needful_nocast_0  needful::Nocast0Struct{}
@@ -275,395 +577,20 @@
 #endif
 
 
-/***[[ Option(T): EXPLICITLY DISENGAGE-ABLE TYPE ]]***************************
-**
-** Docs: https://needful.metaeducation.com/option
-**
-** Option() provides targeted functionality in the vein of Rust's `Option`
-** and C++'s `std::optional`:
-**
-**     Option(char*) abc = "abc";
-**     Option(char*) xxx = none;  // nullptr is none synonym if pointer type
-**
-**     if (abc)
-**        printf("abc is truthy, so `unwrap abc` is safe!\n")
-**
-**     if (! xxx)
-**        printf("XXX is falsey, so don't `unwrap xxx`...\n")
-**
-**     char* s1 = abc;                  // ! compile-time error !
-**     Option(char*) s2 = abc;          // legal
-**
-**     char* s3 = unwrap xxx;           // ! runtime error (if debug build) !
-**     char* s4 = opt xxx;              // gets nullptr out (no null-check)
-**
-** It leverages the natural boolean coercibility of the contained type.  So
-** you can use it with things like pointers, integers or enums...anywhere the
-** C build can treat 0 as a "falsey" state.
-*/
-
-typedef enum {
-    NEEDFUL_NONE_ENUM_0 = 0
-} NeedfulNoneEnum;
-
-#define NeedfulNone  NeedfulNoneEnum  /* unique type if C++ enhanced */
-#define needful_none  needful_nocast_0  /* unique type if C++ enhanced */
-
-#define NeedfulOption(T)  T
-
-#define needful_opt  /* no-op in C build */
-
-#define needful_postfix_extract_option  /* no-op in C build */
-
-
-/****[[ Fallible(T): LIKE Option(T) BUT RESULT MUST BE USED ]]****************
-**
-** Needful's Result(T) uses thread-global variables to multiplex an error on
-** top of an arbitrary return value.  Fallible(T) does something simpler: it
-** just lets you mark a return value as Fallible(T) to be a [[nodiscard]]
-** version of an Option(T) (like Rust's #[must_use]).
-**/
-
-#define NeedfulFallible(T)  T
-#define needful_unwrap_fallible  /* no-op in C build */
-#define needful_infallible  /* no-op in C build */
-
-
-/****[[ SCOPE_GUARD: PROTECT FROM UNSAFE MACRO USAGES ]]**********************
-**
-** Creates a unique-named unused variable so that macros like trap/require/
-** assume produce a compile error if used in an unbraced branch slot.
-*/
-
-#define NEEDFUL_NOOP  ((void)0)
-
-#define NEEDFUL_PASTE2(a, b)  a##b
-#define NEEDFUL_PASTE1(a, b)  NEEDFUL_PASTE2(a, b)
-
-#define NEEDFUL_UNIQUE_NAME(base)  NEEDFUL_PASTE1(base, __LINE__)
-
-#if defined(NDEBUG)
-    #define NEEDFUL_SCOPE_GUARD  NEEDFUL_NOOP
-#else
-    #define NEEDFUL_SCOPE_GUARD /* Clang v15 needs braces in switch cases */ \
-        int NEEDFUL_UNIQUE_NAME(_statement_must_be_in_braces_); \
-        NEEDFUL_UNUSED(NEEDFUL_UNIQUE_NAME(_statement_must_be_in_braces_))
-#endif
-
-
-/****[[ unreachable: INDICATE DIVERGENCE ]]***********************************
-**
-** Docs: https://needful.metaeducation.com/unreachable
-**
-** In Release mode (-O3/NDEBUG),the compiler aggressively deletes the dead
-** branch and optimizes switch jump tables. Triggers an assert in Debug mode.
-**
-** Uses `needful_nocast_0` and `needful_struct_0` to polymorphically satisfy
-** function return signatures without manual type boilerplate.  Depending
-** on how much compatibility you need in C compilers, you could use the
-** needful_dead_end
-**
-** (Note you can `#undef needful_builtin_unreachable` and redefine if needed.)
-**/
-
-#if defined(_MSC_VER)  /* MSVC __assume(0) even works with /Ob0 (no-inline) */
-    #define needful_builtin_unreachable  __assume(0)
-#elif defined(__GNUC__) || defined(__clang__)  /* GCC/Clang take the hint */
-    #define needful_builtin_unreachable  __builtin_unreachable()
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
-    #include <stddef.h>  /* C23 has standard unreachable() in <stddef.h> */
-    #define needful_builtin_unreachable  unreachable()
-#else
-    #define needful_builtin_unreachable  ((void)0)  /* fall back to a no-op */
-#endif
-
-#define needful_unreachable  do { \
-    NEEDFUL_ASSERT(false); \
-    needful_builtin_unreachable; \
-    return needful_nocast_0; \
-  } while (0)
-
-#define needful_unreachable_void  do { \
-    NEEDFUL_ASSERT(false); \
-    needful_builtin_unreachable; \
-    return; \
-  } while (0)
-
-#define needful_unreachable_struct(T)  do { \
-    NEEDFUL_ASSERT(false); \
-    needful_builtin_unreachable; \
-    return (T)needful_struct_0; \
-  } while (0)
-
-  #define needful_unreachable_array  do { \
-    NEEDFUL_ASSERT(false); \
-    needful_builtin_unreachable; \
-    return needful_array_0; \
-  } while (0)
-
-
-/****[[ NORETURN shim ]]******************************************************
-**
-** The Result(T) macros use noreturn in Needful_Panic_Abruptly(), so we define
-** it here in a way that works in both C and C++.
-**
-** `needful_dead_end;` can dodge using return-type-correct unreachable forms
-** (e.g. needful_unreachable_struct(T)) in *MOST* C compilers.  But some will
-** still warn about "control reaches end of non-void function".  If you seek
-** maximum generality in C environments, use `needful_unreachable_*` macros.
-*/
-
- #if !defined(__cplusplus)
-  #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-    #define NEEDFUL_NORETURN  _Noreturn  /* C99 and higher */
-  #else
-    #define NEEDFUL_NORETURN  /* no-op in C pre-C11 */
-  #endif
-#else
-    #define NEEDFUL_NORETURN  [[noreturn]]  /* C++11 and higher */
-#endif
-
-NEEDFUL_NORETURN static inline void needful_dead_end_inline(void) {
-    NEEDFUL_ASSERT(false);
-    needful_builtin_unreachable;
-}
-
-#define needful_dead_end  needful_dead_end_inline()
-
-
-/****[[ Result(T): MULTIPLEXED ERROR AND RETURN RESULT ]]*********************
-**
-** Docs: https://needful.metaeducation.com/result
-**
-** These macros provide a C/C++-compatible mechanism for propagating and
-** handling errors in a style similar to Rust's `Result<T, E>`, all without
-** requiring exceptions or setjmp/longjmp in C++ builds.
-**
-** You can write code like this:
-**
-**     Result(int) Some_Func(int x) {
-**         if (x < 304)
-**             return fail ("the value is too small");
-**         return x + 20;  // ^-- sets thread-local state
-**     }
-**
-**     Result(int) Other_Func(void) {
-**         trap (
-**           int y = Some_Func(1000)
-**         );
-**         assert(y == 1020);
-**
-**         trap (
-**           int z = Some_Func(10)  // embedded `return` bubbles the failure
-**         );
-**         printf("this would never be reached...");
-**
-**         return z;
-**     }
-**
-** Also of particular note is the syntax for catching "exceptional" cases
-** (though again, not C++ exceptions and not longjmps).  This syntax looks
-** particularly natural due to clever use of a `for` loop to get a scope:
-**
-**     int result = Some_Func(10 + 20) except (Error* e) {
-**         printf("caught an error: %s\n", e->message);  // e scoped to block
-**     }
-**     else {
-**         printf("didn't have an error, and else clause works!!");
-**     }
-**
-** So the macros enable a shockingly literate style of programming that is
-** portable between C and C++, avoids exceptions and longjmps, and provides
-** clear, explicit error handling and propagation.
-*/
-
-#define NeedfulResult(T)  T
-
-#define NEEDFUL_RESULT_0  needful_nocast_0  /* unique type if C++ enhanced */
-
-#define needful_make_failure(...) \
-    (Needful_Assert_Not_Failing(), \
-        Needful_Set_Failure(__VA_ARGS__), \
-        NEEDFUL_RESULT_0)
-
-#define needful_panic(...) do { \
-    Needful_Assert_Not_Failing(); \
-    Needful_Panic_Abruptly(__VA_ARGS__); \
-} while (0)
-
-#define needful_postfix_extract_result  /* no-op in C build */
-
-#define needful_return_if_failed(_stmt_) \
-    NEEDFUL_SCOPE_GUARD; \
-    Needful_Assert_Not_Failing(); \
-    _stmt_  needful_postfix_extract_result; \
-    if (Needful_Get_Failure()) { \
-        return NEEDFUL_RESULT_0; \
-    } NEEDFUL_NOOP  /* force require semicolon at callsite */
-
-#define needful_abort_if_failed(_stmt_) \
-    NEEDFUL_SCOPE_GUARD; \
-    Needful_Assert_Not_Failing(); \
-    _stmt_ needful_postfix_extract_result; \
-    if (Needful_Get_Failure()) { \
-        Needful_Panic_Abruptly(Needful_Test_And_Clear_Failure()); \
-        needful_builtin_unreachable; \
-    } NEEDFUL_NOOP  /* force require semicolon at callsite */
-
-#define needful_assert_not_failed(_stmt_) \
-    NEEDFUL_SCOPE_GUARD; \
-    Needful_Assert_Not_Failing(); \
-    _stmt_ needful_postfix_extract_result; \
-    Needful_Assert_Not_Failing()
-
-#define needful_catch_if_failed(_decl_) \
-    /* _stmt_ */ needful_postfix_extract_result; /* v-- see docs RE:_once */ \
-    for (_decl_ = Needful_Get_Failure(), *_once = nullptr; !_once; ++_once) \
-      if (Needful_Test_And_Clear_Failure()) /* allow else clause to attach */
-        /* {body} implicitly picked up after macro by for, decl is scoped */
-
-#define needful_extract_failure(_expr_) \
-    (Needful_Assert_Not_Failing(), _expr_ needful_postfix_extract_result, \
-        Needful_Test_And_Clear_Failure())
-
-#if defined(NEEDFUL_DECLARE_RESULT_HOOKS) && NEEDFUL_DECLARE_RESULT_HOOKS
-
-#include <stdio.h>   /* fprintf, fflush, stderr */
-#include <stdlib.h>  /* exit */
-
-const char* g_needful_failure;  /* can only define once in project */
-
-const char* Needful_Test_And_Clear_Failure() {
-    const char* e = g_needful_failure;
-    g_needful_failure = (const char*)0;
-    return e;
-}
-
-#define Needful_Get_Failure() \
-    g_needful_failure
-
-#define Needful_Set_Failure(error) \
-   (g_needful_failure = error)
-
-NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
-    fprintf(stderr, "Panic: %s\n", error);
-    fflush(stderr);
-    exit(1);
-}
-
-#define Needful_Assert_Not_Failing() \
-    NEEDFUL_ASSERT(g_needful_failure == (const char*)0)
-
-#endif  /* NEEDFUL_DECLARE_RESULT_HOOKS */
-
-
-/****[[ NULLPTR-REACTIVE MACROS ]]********************************************
-**
-** These macros react to the presence of a nullptr in the expression, and can
-** also deal with Option(T) expressions.
-**/
-
-#define needful_is_nullptr(_expr_) \
-    ((_expr_ needful_postfix_extract_option) == nullptr)
-
-#define needful_return_if_nullptr(_expr_) \
-    do { if (needful_is_nullptr(_expr_)) { return needful_none; } } while (0)
-
-#define needful_abort_if_nullptr(_expr_) \
-    do { if (needful_is_nullptr(_expr_)) { abort(); } } while (0)
-
-#define needful_tolerate_if_nullptr(_expr_) \
-    NEEDFUL_USED(needful_is_nullptr(_expr_))
-
-
-/****[[ Sink(T) / Init(T): INDICATE FUNCTION OUTPUT PARAMETERS ]]***********
-**
-** Docs: https://needful.metaeducation.com/contra
-**
-** The idea behind a Sink() is to be able to mark on a function's interface
-** when a function argument passed by pointer is intended as an output.
-** This has benefits of documentation, and can also be given some teeth by
-** scrambling the memory that the pointer points at (so long as it isn't an
-** "in-out" parameter).
-**
-** But there's another feature implemented here, which is *covariance* for
-** input parameters, and "contravariance" for output parameters.  This only
-** matters if you're applying inheritance selectively to datatypes in C++
-** builds to add checking to your C codebase.  See the implementation of
-** contravariance in /needful-enhanced/needful-contra.hpp for more details.
-*/
-
-#define NeedfulSink(T)  T *
-#define NeedfulInit(T)  T *
-
-#define NeedfulContra(T)  T *
-#define NeedfulExact(T)  T  /* precise type */
-
-
-/****[[ known(T,expr): COMPILE-TIME TYPE ASSERTION INSIDE MACROS ]]**********
-**
-** Docs: https://needful.metaeducation.com/known
-**
-** Type-checks an expression against T at compile-time without runtime cost.
-** Uses no function template, so not a call even in unoptimized debug builds!
-**
-**      int* ptr = ...;
-**      void *p = known(int*, ptr);  // succeeds at compile-time
-**
-**      char* ptr = ...;
-**      void *p = known(int*, ptr);   // ERROR: fails at compile-time
-**
-** As with casts, lenient forms pass through a const T* if the input is const,
-** vs. needing `const T*` at callsites.  `rigid_known()` enforces mutability.
-*/
-
-#define needful_lenient_known(T,expr)        (expr)
-#define needful_rigid_known(T,expr)          (expr)
-
-#define needful_rigid_known_not(T,expr)      (expr)
-#define needful_lenient_known_not(T,expr)    (expr)
-
-#define needful_rigid_known_any(TLIST,expr)  (expr)
-/* no needful_lenient_known_any yet */
-
-#define needful_known_lvalue(variable)  (*&variable)
-
-#define needful_lenient_exactly(T,expr)      (expr)
-#define needful_rigid_exactly(T,expr)        (expr)
-
-#define needful_known_literal(T,expr)        (expr)
-
-
-/****[[ ENABLEABLE: Argument Type Subsetting ]]*******************************
-*/
-
-#define ENABLE_IF_EXACT_ARG_TYPE(...)
-#define DISABLE_IF_EXACT_ARG_TYPE(...)
-#define ENABLEABLE(T, name)  T name
-
-
 /****[[ VISIBLE (AND HOOKABLE!) ERGONOMIC CASTS ]]****************************
 **
 ** Docs: https://needful.metaeducation.com/cast
 **
-** These macros for casting provide *easier-to-spot* variants of parentheses
-** cast (so you can see where the casts are in otherwise-parenthesized
-** expressions).  They also document the semantic purpose of the cast.
-**
-** The C definitions are trivial: they all act like a parenthesized cast.  But
-** NEEDFUL_CPP_ENHANCED builds enforce narrower policies.  Also, the casts are
-** designed to be "hookable" in C++.  These can be compile-time checks (to
-** limit what types can be cast to what), as well as runtime checks that can
-** actually validate the bits being cast are legal for the target type!
-**
-** All casts have zero overhead in release builds.  And Needful bends over
-** backwards so that debug builds (which won't inline functions) avoid using
-** functions where possible--almost everything is done at compile-time.
+** Casts that are easy to spot and label their intent.  In C they're all a
+** parenthesized cast; enhanced builds enforce narrower policies, and casts
+** become hookable for compile-time and runtime validation.  Zero-overhead in
+** release builds.
 **
 *****[[ CAST SELECTION GUIDE ]]***********************************************
 **
 ** SAFETY LEVEL
 **    - Hookable cast:            cast()       // safe default w/debug hooks
+**    - ...in generic macros:     generic_cast()  // cast() + allows upcasts
 **    - Unhooked/unchecked cast:  raw_cast()   // e.g. for fresh malloc()s
 **    - Raw cast of valid data:   fast_cast()  // to avoid hooks on hot paths
 **
@@ -693,6 +620,7 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 #define needful_lenient_unhookable_cast(T,expr)     ((T)(expr))
 
 #define needful_cast /* (T,expr) */           needful_lenient_hookable_cast
+#define needful_generic_cast(T,expr)          ((T)(expr))
 #define needful_raw_cast /* (T,expr) */       needful_lenient_unhookable_cast
 
 #if defined(NEEDFUL_FAST_CAST_IS_SLOW)
@@ -739,144 +667,50 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
     ((T)(__VA_ARGS__))
 
 
-/****[[ c_cast_known: WORKAROUND FOR cast(T, known(T, ...)) ]]****************
+/****[[ known(T,expr): COMPILE-TIME TYPE ASSERTION INSIDE MACROS ]]**********
 **
-** `cast(T, known(T, expr))` has macro-expansion issues when T contains
-** commas.  This combined form sidesteps the problem using c_cast() directly.
-**/
+** Docs: https://needful.metaeducation.com/known
+**
+** Type-checks an expression against T at compile time, with no function
+** template--so not even a call in unoptimized debug builds.  As with casts,
+** lenient forms pass a const T* through; rigid ones enforce mutability.
+** (`c_cast_known` exists because `cast(T, known(T, expr))` breaks if T
+** contains commas.)
+*/
+
+#define needful_lenient_known(T,expr)        (expr)
+#define needful_rigid_known(T,expr)          (expr)
+
+#define needful_rigid_known_not(T,expr)      (expr)
+#define needful_lenient_known_not(T,expr)    (expr)
+
+#define needful_rigid_known_any(TLIST,expr)  (expr)
+/* no needful_lenient_known_any yet */
+
+#define needful_known_lvalue(variable)  (*&variable)
+
+#define needful_lenient_exactly(T,expr)      (expr)
+#define needful_rigid_exactly(T,expr)        (expr)
+
+#define needful_known_literal(T,expr)        (expr)
 
 #define needful_rigid_c_cast_known(T,expr) \
     needful_c_cast(T,expr)
 
-#define needful_lenient_c_cast_known(T,expr) /* const passthru const [1] */ \
+#define needful_lenient_c_cast_known(T,expr) /* const passthru const */ \
     needful_c_cast(T,expr)
-
-
-/****[[ NEEDFUL_DOES_CORRUPTIONS + CORRUPTION SEED/DOSE ]]********************
-**
-** See Corrupt_If_Needful() for more information.
-**
-** 1. We do not do Corrupt_If_Needful() with static analysis, because tha
-**    makes variables look like they've been assigned to the static analyzer.
-**    It should use its own notion of when things are "garbage" (e.g. this
-**    allows reporting of use of unassigned values from inline functions.)
-**
-** 2. Generate some variability, but still deterministic.
-*/
-
-#if !defined(NEEDFUL_DOES_CORRUPTIONS)
-   #define NEEDFUL_DOES_CORRUPTIONS  0
-#endif
-
-#if (! NEEDFUL_DOES_CORRUPTIONS)
-    #define Corrupt_If_Needful(var)  NEEDFUL_NOOP
-    #define Assert_Corrupted_If_Needful(ptr)  NEEDFUL_NOOP
-#else
-    /* STATIC_ASSERT(! DEBUG_STATIC_ANALYZING); */  /* [1] */
-
-    #include <string.h>  /* for memset */
-
-    #define Corrupt_If_Needful(var) \
-        memset(&(var), 0xBD, sizeof(var))  /* C99 fallback mechanism */
-
-    #define Assert_Corrupted_If_Needful(var) do { \
-        if (*(unsigned char*)(&(var)) != 0xBD)  /* cheap check vs. loop */ \
-            NEEDFUL_ASSERT("Expected variable to be corrupt and it was not"); \
-    } while (0)
-#endif
-
-#define NEEDFUL_USES_CORRUPT_HELPER  0
-
-
-/****[[ MARK USED/UNUSED VARIABLES ]]*****************************************
-**
-** Used in coordination with the `-Wunused-variable` setting of the compiler.
-**
-** NEEDFUL_UNUSED() can actually randomize non-const variable contents to
-** help detect use of something that was meant to be unused.
-**
-** NEEDFUL_USED()
-**
-** PASSTHRU() is to make commentary macros that do nothing, but Clang would
-** warn about an unused result if you said `#define Some_Remark(expr) (expr)`
-*/
-
-#define NEEDFUL_UNUSED(...)  ((void)(__VA_ARGS__))
-#define NEEDFUL_USED(...)    ((void)(__VA_ARGS__))
-#define NEEDFUL_PASSTHRU(...)  ((void)0, __VA_ARGS__)  /* (void)0 for Clang */
-
-
-/****[[ STATIC_ASSERT, STATIC_IGNORE, STATIC_FAIL ]]**************************
-**
-** 1. C11 added _Static_assert(), so use that when available in C builds.
-**    Pre-C11 C has too many edge cases for a portable shim, so it remains
-**    a no-op there.  The C++ enhanced build enforces STATIC_ASSERT in all
-**    standards (we avoid non-essential __cplusplus #ifdefs in needful.h)
-*/
-
-#define NEEDFUL_STATIC_IGNORE(expr) /* https://stackoverflow.com/q/53923706 */ \
-    struct NEEDFUL_UNIQUE_NAME(needful_noop_)  /* callsite semicolon trick */
-
-#if !defined(__cplusplus) \
-    && defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-    #define NEEDFUL_STATIC_ASSERT(cond) \
-        _Static_assert((cond), #cond)
-#else
-    #define NEEDFUL_STATIC_ASSERT(cond) \
-        NEEDFUL_STATIC_IGNORE(cond)  /* pre-C11 C version is noop [1] */
-#endif
-
-#define NEEDFUL_STATIC_ASSERT_NOT(cond) \
-    NEEDFUL_STATIC_ASSERT(! (cond))
-
-#define NEEDFUL_STATIC_FAIL(msg) \
-    typedef int static_fail_##msg[-1]  /* message has to be a C identifier */
-
-
-/****[[ STATIC ASSERT LVALUE TO HELP EVIL MACRO USAGE ]]**********************
-**
-** Macros that repeat an argument are dangerous if it has a side-effect.
-** Asserting the argument is an lvalue (assignable) rules out temporaries
-** and most side-effecting expressions at the callsite.
-*/
-
-#define NEEDFUL_STATIC_ASSERT_LVALUE(variable) \
-    NEEDFUL_USED(*&variable)
-
-
-/****[[ NO-OP STATIC_ASSERTS THAT VALIDATE EXPRESSIONS ]]*********************
-**
-** These are utilized by the commentary macros.  They are no-ops in C, but
-** the C++ overrides can help keep comments current by ensuring the
-** expressions they take will compile (hence variables named by them are
-** valid, etc.)
-*/
-
-#define NEEDFUL_STATIC_ASSERT_DECLTYPE_BOOL(expr)  NEEDFUL_NOOP
-
-#define NEEDFUL_STATIC_ASSERT_DECLTYPE_VALID(expr) NEEDFUL_NOOP
 
 
 /****[[ COMMENTS WITH TEETH ]]************************************************
 **
 ** Docs: https://needful.metaeducation.com/comments
 **
-** The idea beind shorthands like `possibly()` is to replace comments that are
-** carrying information about something that *might* be true:
-**
-**     int i = Get_Integer(...);  // i may be < 0
-**
-** Even the C no-op version of `possibly()` lets you break it out so the
-** visual flow is better, and less likely to overflow a line:
+** Prose comments go stale silently when a variable is renamed.  These wrap
+** the expression instead, so enhanced builds check it still compiles (C
+** builds discard it).  Uppercase versions work at global scope.
 **
 **     int i = Get_Integer(...);
-**     possibly(i < 0);
-**
-** But the C++ overload of STATIC_ASSERT_DECLTYPE_BOOL() allows it to make
-** sure your expression is well-formed at compile-time.  This pattern is
-** applied to the others as well, keeping your identifiers up to date.
-**
-** Uppercase versions, can be used in global scope (more limited abilities)
+**     possibly(i < 0);   // rename `i` and this fails the build
 */
 
 #define needful_possibly /* (cond) */     NEEDFUL_STATIC_ASSERT_DECLTYPE_BOOL
@@ -899,27 +733,217 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 /* NEEDFUL_HEEDED makes no sense in global scope, right? */
 
 
-/****[[ NODISCARD shim ]]*****************************************************
+/****[[ CORRUPTION: MAKE READ-BEFORE-WRITE CRASH INSTEAD OF LURK ]]**********
 **
-** If you are using a C++17 compiler or higher, this will be redefined by the
-** C++ enhancements as `[[nodiscard]]`.  It's very important for noticing
-** that you haven't handled a Result(T) return value from a function with
-** some kind of `trap`/`require`/`except`/`assume`/`rescue`.  This also helps
-** catch things like writing `fail(...)` instead of `return fail (...)`.
+** Docs: https://needful.metaeducation.com/contra
+**
+** Scrambling dead variables turns "reads a stale value, misbehaves later"
+** into "crashes here."  Enhanced builds do it to Sink(T) slots; these helpers
+** do it by hand.  Off by default (costs cycles); keep it off under static
+** analysis, where memset hides uninitialized-use bugs.
+*/
+
+#if !defined(NEEDFUL_DOES_CORRUPTIONS)
+   #define NEEDFUL_DOES_CORRUPTIONS  0
+#endif
+
+#if !NEEDFUL_DOES_CORRUPTIONS
+    #define Corrupt_If_Needful(var)  NEEDFUL_NOOP
+    #define Assert_Corrupted_If_Needful(ptr)  NEEDFUL_NOOP
+#else
+    #include <string.h>  /* for memset */
+
+    #define Corrupt_If_Needful(var) \
+        memset(&(var), 0xBD, sizeof(var))  /* C99 fallback mechanism */
+
+    #define Assert_Corrupted_If_Needful(var) do { \
+        if (*(unsigned char*)(&(var)) != 0xBD)  /* cheap check vs. loop */ \
+            NEEDFUL_ASSERT_MSG("Expected variable to be corrupt and it was not"); \
+    } while (0)
+#endif
+
+#define NEEDFUL_USES_CORRUPT_HELPER  0
+
+
+/*****************************************************************************
+**
+**  PART 2: THE PLUMBING (PORTABILITY SHIMS AND UTILITIES USED BY PART 1)
+**
+*****************************************************************************/
+
+
+/****[[ NEEDFUL_NULLPTR AND OPTIONAL nullptr SHIM ]]**************************
+**
+** Pre-C23 C may define NULL as integer 0, which is unsafe in variadic pointer
+** calls and rejected by Option(T*). Needful supplies a `nullptr` shim;
+** internal macros use NEEDFUL_NULLPTR. /setup#nullptr
+*/
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) \
+    && __STDC_VERSION__ >= 202311L \
+    && (!defined(_MSC_VER) || defined(__clang__))  /* MSVC lacks it so far */
+    #define NEEDFUL_C23_NULLPTR  1  /* a real keyword (not a macro) */
+#else
+    #define NEEDFUL_C23_NULLPTR  0
+#endif
+
+#if defined(__cplusplus) || NEEDFUL_C23_NULLPTR
+    #define NEEDFUL_NULLPTR  nullptr
+#else
+    #define NEEDFUL_NULLPTR  ((void*)0)
+#endif
+
+#if !defined(NEEDFUL_NO_NULLPTR_SHIM)
+    #define NEEDFUL_NO_NULLPTR_SHIM  0
+#endif
+#if !NEEDFUL_NO_NULLPTR_SHIM
+  #if defined(__cplusplus)
+    #include <cstddef>  /* defines `using nullptr_t = decltype(nullptr);` */
+  #elif !NEEDFUL_C23_NULLPTR && !defined(nullptr)  /* don't shadow keyword */
+    #define nullptr  ((void*)0)
+  #endif
+#endif
+
+
+/****[[ NOOP, UNIQUE_NAME, USED/UNUSED, SCOPE_GUARD ]]***********************
+**
+** NEEDFUL_USED() quiets `-Wunused-variable`.  Enhanced builds can make
+** NEEDFUL_UNUSED() scramble non-const contents, to catch later use.
+** NEEDFUL_SCOPE_GUARD makes statement macros like return_if_failed a compile
+** error in an unbraced branch slot, at no runtime cost, in all builds.
+** (How: /result#scope-guard)
+*/
+
+#define NEEDFUL_NOOP  ((void)0)
+
+#define NEEDFUL_PASTE2(a, b)  a##b
+#define NEEDFUL_PASTE1(a, b)  NEEDFUL_PASTE2(a, b)
+
+#define NEEDFUL_UNIQUE_NAME(base)  NEEDFUL_PASTE1(base, __LINE__)
+
+#define NEEDFUL_USED(...)    ((void)(__VA_ARGS__))
+#define NEEDFUL_UNUSED(...)  ((void)(__VA_ARGS__))
+
+#define NEEDFUL_SCOPE_GUARD /* typedef: a declaration w/no object or code */ \
+    typedef int NEEDFUL_UNIQUE_NAME(_statement_must_be_in_braces_); \
+    NEEDFUL_USED(sizeof(NEEDFUL_UNIQUE_NAME(_statement_must_be_in_braces_)))
+
+
+/****[[ unreachable: INDICATE DIVERGENCE ]]***********************************
+**
+** Docs: https://needful.metaeducation.com/unreachable
+**
+** Asserts if reached in debug; in release, tells the compiler the path is
+** impossible. Use the return-specific forms for void and struct functions.
+** `needful_builtin_unreachable` may be redefined.
+**/
+
+#if defined(_MSC_VER)  /* MSVC __assume(0) even works with /Ob0 (no-inline) */
+    #define needful_builtin_unreachable  __assume(0)
+#elif defined(__GNUC__) || defined(__clang__)  /* GCC/Clang take the hint */
+    #define needful_builtin_unreachable  __builtin_unreachable()
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+    #include <stddef.h>  /* C23 has standard unreachable() in <stddef.h> */
+    #define needful_builtin_unreachable  unreachable()
+#else
+    #define needful_builtin_unreachable  ((void)0)  /* fall back to a no-op */
+#endif
+
+#define needful_unreachable  do { \
+    NEEDFUL_ASSERT_MSG("unreachable"); \
+    needful_builtin_unreachable; \
+    return needful_nocast_0; \
+  } while (0)
+
+#define needful_unreachable_void  do { \
+    NEEDFUL_ASSERT_MSG("unreachable"); \
+    needful_builtin_unreachable; \
+    return; \
+  } while (0)
+
+#define needful_unreachable_struct(T)  do { \
+    NEEDFUL_ASSERT_MSG("unreachable"); \
+    needful_builtin_unreachable; \
+    return (T)needful_struct_0; \
+  } while (0)
+
+/* (No unreachable_array: C functions can't return arrays.) */
+
+
+/****[[ NORETURN shim ]]******************************************************
+**
+** Mark non-returning functions.  `needful_dead_end;` ends a path without a
+** return value, but some C compilers still warn "control reaches end of
+** non-void function"; `needful_unreachable_*` forms are fully portable.
+*/
+
+ #if !defined(__cplusplus)
+  #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+    #define NEEDFUL_NORETURN  _Noreturn  /* C11 and higher */
+  #else
+    #define NEEDFUL_NORETURN  /* no-op in C pre-C11 */
+  #endif
+#else
+    #define NEEDFUL_NORETURN  [[noreturn]]  /* C++11 and higher */
+#endif
+
+NEEDFUL_NORETURN static inline void needful_dead_end_inline(void) {
+    NEEDFUL_ASSERT_MSG("dead_end");
+    needful_builtin_unreachable;
+}
+
+#define needful_dead_end  needful_dead_end_inline()
+
+
+/****[[ STATIC_ASSERT, STATIC_IGNORE, STATIC_FAIL ]]**************************
+**
+** STATIC_ASSERT is _Static_assert in C11 and static_assert in C++; it is a
+** no-op in earlier C. STATIC_FAIL still fails earlier C, without a message.
+** ASSERT_LVALUE rejects temporaries; DECLTYPE checks support comment macros.
+*/
+
+#define NEEDFUL_STATIC_IGNORE(expr) /* https://stackoverflow.com/q/53923706 */ \
+    struct NEEDFUL_UNIQUE_NAME(needful_noop_)  /* caller supplies semicolon */
+
+#if defined(__cplusplus)  /* else a false one passes w/o NEEDFUL_CPP_ENHANCED */
+    #define NEEDFUL_STATIC_ASSERT(...) /* variadic: commas in templates */ \
+        static_assert((__VA_ARGS__), #__VA_ARGS__)
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+    #define NEEDFUL_STATIC_ASSERT(cond) \
+        _Static_assert((cond), #cond)
+#else
+    #define NEEDFUL_STATIC_ASSERT(cond) \
+        NEEDFUL_STATIC_IGNORE(cond)  /* pre-C11 C version is a no-op */
+#endif
+
+#define NEEDFUL_STATIC_ASSERT_NOT(cond) \
+    NEEDFUL_STATIC_ASSERT(! (cond))
+
+#if defined(__cplusplus)
+    #define NEEDFUL_STATIC_FAIL(msg)  static_assert(0, msg)
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+    #define NEEDFUL_STATIC_FAIL(msg)  _Static_assert(0, msg)
+#else
+    #define NEEDFUL_STATIC_FAIL(msg) /* message unavailable pre-C11 */ \
+        typedef int NEEDFUL_UNIQUE_NAME(needful_static_fail_)[-1]
+#endif
+
+#define NEEDFUL_STATIC_ASSERT_LVALUE(variable) \
+    NEEDFUL_USED(*&variable)
+
+#define NEEDFUL_STATIC_ASSERT_DECLTYPE_BOOL(expr)  NEEDFUL_NOOP
+
+#define NEEDFUL_STATIC_ASSERT_DECLTYPE_VALID(expr) NEEDFUL_NOOP
+
+
+/****[[ NODISCARD and ALWAYS_INLINE shims ]]**********************************
+**
+** NEEDFUL_NODISCARD becomes `[[nodiscard]]` in enhanced builds, which is what
+** flags a Result(T) dropped on the floor.  NEEDFUL_ALWAYS_INLINE inlines even
+** in unoptimized builds (so e.g. a no-op cast hook costs nothing in debug).
 */
 
 #define NEEDFUL_NODISCARD  /* default to no-op in C or pre-C++17 */
-
-
-/****[[ ALWAYS_INLINE shim ]]**************************************************
-**
-** Hints to the compiler to inline a function even in non-optimized builds.
-** In GCC/Clang this is __attribute__((always_inline)) and in MSVC it is
-** __forceinline.  When neither is available it falls back to plain `inline`.
-**
-** The primary use is marking the trivial no-op default CastHook::Validate_Bits
-** so that debug builds pay zero cost when no hook has been registered.
-*/
 
 #if defined(__GNUC__) || defined(__clang__)
     #define NEEDFUL_ALWAYS_INLINE  __attribute__((always_inline)) inline
@@ -932,16 +956,9 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 
 /*****************************************************************************
 **
-**  OPTIONAL SHORHANDS FOR THE `NEEDFUL_XXX` MACROS AS JUST `XXX` MACROS
+**  PART 3: OPTIONAL ALIASES FOR `NEEDFUL_XXX` MACROS AS JUST `XXX` MACROS
 **
-******************************************************************************
-**
-** These are SIMPLE ALIASES, and the parameterization is given as a comment
-** for documentation purposes.  There can be big breakages when an expansion
-** might produce commas inside angle brackets in C++ builds, and variadic
-** forwarding doesn't always work around that.  It's cleaner and safer (and
-** faster at compile time) to do it this way.
-*/
+*****************************************************************************/
 
 #if !defined(NEEDFUL_DEFINE_ALL_SHORTHANDS)
     #define NEEDFUL_DEFINE_ALL_SHORTHANDS  0
@@ -952,13 +969,13 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 #endif
 #if NEEDFUL_OPTION_SHORTHANDS
     #define Need /* (T) */          NeedfulNeed
-    #define unwrap /* ... */        needful_unwrap
     #define needed /* ... */        needful_needed
 
     #define None                    NeedfulNone
     #define none                    needful_none
 
     #define Option /* (T) */        NeedfulOption
+    #define unwrap /* ... */        needful_unwrap
     #define opt /* ... */           needful_opt
 #endif
 
@@ -966,23 +983,24 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
     #define NEEDFUL_CAST_SHORTHANDS  NEEDFUL_DEFINE_ALL_SHORTHANDS
 #endif
 #if NEEDFUL_CAST_SHORTHANDS
-    #define cast /* (T,...) */      needful_cast
-    #define raw_cast /* (T,...) */  needful_raw_cast
-    #define fast_cast /* (T,...) */  needful_fast_cast
+    #define cast /* (T,...) */          needful_cast
+    #define generic_cast /* (T,...) */  needful_generic_cast
+    #define raw_cast /* (T,...) */      needful_raw_cast
+    #define fast_cast /* (T,...) */     needful_fast_cast
 
     #define c_cast /* (T,...) */    needful_c_cast
 
     #define m_cast /* (T,...) */    needful_mutable_cast
 
-    #if !defined(NEEDFUL_ICAST_SLOW_BUILD)  /* default off, fast builds [1] */
-        #define NEEDFUL_ICAST_SLOW_BUILD  0
+    #if !defined(NEEDFUL_ICAST_SLOW_BUILD)  /* i_cast checking is off by */
+        #define NEEDFUL_ICAST_SLOW_BUILD  0  /* default, to keep builds fast */
     #endif
     #if NEEDFUL_ICAST_SLOW_BUILD
       #define i_cast /* (T,...) */    needful_integer_cast
     #else
       #define i_cast /* (T,...) */    needful_c_cast
     #endif
-    #define ii_cast /* (T,...) */   needful_integer_cast  /* see [1] */
+    #define ii_cast /* (T,...) */   needful_integer_cast  /* always checked */
 
     #define p_cast /* (T,...) */    needful_pointer_cast
     #define f_cast /* (T,...) */    needful_function_cast
@@ -1003,24 +1021,48 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 #if NEEDFUL_RESULT_SHORTHANDS
     #define Result /* (T) */             NeedfulResult
 
-    #define make_failure /* (...) */     needful_make_failure
+    #define return_fail /* (...) */      needful_return_fail
+    #define return_fail_struct /* (T, ...) */ needful_return_fail_struct
     #define panic /* (...) */            needful_panic
 
     #define return_if_failed /* (stmt) */    needful_return_if_failed
-    #define abort_if_failed /* (stmt) */     needful_abort_if_failed
+    #define return_if_failed_struct /* (T, stmt) */ \
+        needful_return_if_failed_struct
+    #define panic_if_failed /* (stmt) */     needful_panic_if_failed
     #define assert_not_failed /* (stmt) */   needful_assert_not_failed
     #define catch_if_failed /* (decl) {} */  needful_catch_if_failed
     #define extract_failure /* (expr) */     needful_extract_failure
 #endif
 
-#if !defined(NEEDFUL_NULLPTR_SHORTHANDS)
-    #define NEEDFUL_NULLPTR_SHORTHANDS  NEEDFUL_DEFINE_ALL_SHORTHANDS
+#if !defined(NEEDFUL_FALLIBLE_SHORTHANDS)
+    #define NEEDFUL_FALLIBLE_SHORTHANDS  NEEDFUL_DEFINE_ALL_SHORTHANDS
 #endif
-#if NEEDFUL_NULLPTR_SHORTHANDS
-    #define is_nullptr /* (_expr) */            needful_is_nullptr
-    #define return_if_nullptr /* (_expr_) */    needful_return_if_nullptr
-    #define abort_if_nullptr /* (_expr_) */     needful_abort_if_nullptr
-    #define tolerate_if_nullptr /* (_expr_) */  needful_tolerate_if_nullptr
+#if NEEDFUL_FALLIBLE_SHORTHANDS
+    #define Fallible /* (T) */              NeedfulFallible
+    #define FallibleVar /* (T) */           NeedfulFallibleVar
+    #define infallible /* ... */            needful_infallible
+
+    #define is_none /* (expr) */            needful_is_none
+    #define return_if_none /* (expr) */     needful_return_if_none
+    #define abort_if_none /* (expr) */      needful_abort_if_none
+    #define assert_not_none /* (expr) */    needful_assert_not_none
+    #define tolerate_none /* (expr) */      needful_tolerate_none
+#endif
+
+#if !defined(NEEDFUL_STATUS_SHORTHANDS)
+    #define NEEDFUL_STATUS_SHORTHANDS  NEEDFUL_DEFINE_ALL_SHORTHANDS
+#endif
+#if NEEDFUL_STATUS_SHORTHANDS
+    #define Status /* (T) */                    NeedfulStatus
+    #define StatusVar /* (T) */                 NeedfulStatusVar
+    #define okay                                needful_okay
+
+    #define is_okay /* (expr) */                needful_is_okay
+    #define status_code /* (expr) */            needful_status_code
+    #define return_if_not_okay /* (T,expr) */   needful_return_if_not_okay
+    #define abort_if_not_okay /* (expr) */      needful_abort_if_not_okay
+    #define assert_okay /* (expr) */            needful_assert_okay
+    #define tolerate_not_okay /* (expr) */      needful_tolerate_not_okay
 #endif
 
 #if !defined(NEEDFUL_CONTRA_SHORTHANDS)
@@ -1045,22 +1087,24 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
     #define lenient_known_not /* (T,expr) */     needful_lenient_known_not
     /*  no lenient_known_any at this time */
 
-    #define known /* (T,expr) [3] */             needful_lenient_known
-    #define known_not /* (T,expr) [3] */         needful_lenient_known_not
+    /* Unprefixed spellings are the lenient variants (const T* passes thru) */
+    #define known /* (T,expr) */                 needful_lenient_known
+    #define known_not /* (T,expr) */             needful_lenient_known_not
+    /* (known_any is the exception: it is rigid, as there is no lenient one) */
     #define known_any /* ((T,...),expr) */       needful_rigid_known_any
 
     #define rigid_c_cast_known /* (T,expr) */    needful_rigid_c_cast_known
     #define lenient_c_cast_known /* (T,expr) */  needful_lenient_c_cast_known
 
-    #define c_cast_known /* (T,expr) [2] */      needful_lenient_c_cast_known
+    #define c_cast_known /* (T,expr) */          needful_lenient_c_cast_known
 
     #define known_lvalue /* (var) */             needful_known_lvalue
 
-    #define lenient_exactly /* (T,expr) [3] */   needful_lenient_exactly
-    #define rigid_exactly /* (T,expr) [3] */     needful_rigid_exactly
-    #define exactly /* (T,expr) [3] */           needful_lenient_exactly
+    #define lenient_exactly /* (T,expr) */       needful_lenient_exactly
+    #define rigid_exactly /* (T,expr) */         needful_rigid_exactly
+    #define exactly /* (T,expr) */               needful_lenient_exactly
 
-    #define known_literal /* (T,expr) [3] */     needful_known_literal
+    #define known_literal /* (T,expr) */         needful_known_literal
 #endif
 
 #if !defined(NEEDFUL_COMMENT_SHORTHANDS)
@@ -1093,17 +1137,14 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
     #if !defined(STATIC_ASSERT)
         #define STATIC_ASSERT /* (...) */  NEEDFUL_STATIC_ASSERT
     #endif
-
     #if !defined(STATIC_ASSERT_LVALUE)
         #define STATIC_ASSERT_LVALUE /* (var) */ NEEDFUL_STATIC_ASSERT_LVALUE
     #endif
-
     #if !defined(STATIC_IGNORE)
         #define STATIC_IGNORE /* (...) */  NEEDFUL_STATIC_IGNORE
     #endif
-
     #if !defined(STATIC_FAIL)
-        #define STATIC_FAIL /* (...) */  NEEDFUL_STATIC_FAIL
+        #define STATIC_FAIL /* ("msg") */  NEEDFUL_STATIC_FAIL
     #endif
 #endif
 
@@ -1114,23 +1155,15 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
   #if !defined(USED)
     #define USED /* (...) */  NEEDFUL_USED
   #endif
-
   #if !defined(UNUSED)
     #define UNUSED /* (...) */  NEEDFUL_UNUSED
   #endif
-
   #if !defined(NOOP)
     #define NOOP  NEEDFUL_NOOP
   #endif
-
-  #if !defined(PASSTHRU)
-    #define PASSTHRU  NEEDFUL_PASSTHRU
-  #endif
-
   #if !defined(NODISCARD)
     #define NODISCARD  NEEDFUL_NODISCARD
   #endif
-
   #if !defined(ALWAYS_INLINE)
     #define ALWAYS_INLINE  NEEDFUL_ALWAYS_INLINE
   #endif
@@ -1139,18 +1172,12 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 
 /*****************************************************************************
 **
-**  OPTIONAL C++ OVERRIDES FOR ABOVE DEFINITIONS TO BRING THE MACROS TO LIFE
+**  PART 4: VERSIONING CONTRACT BETWEEN needful.h AND needful-enhanced/
 **
-******************************************************************************
+**  Note: Version 1.0.0 will be declared when an external client commits
+**        to using the Needful project, after all amendments are finalized.
 **
-** When NEEDFUL_CPP_ENHANCED builds are activated, then supplemental C++
-** headers will #undef the simple definitions given above, and redefine them
-** with elaborately-designed machinery!
-*/
-
-#if !defined(NEEDFUL_CPP_ENHANCED)
-    #define NEEDFUL_CPP_ENHANCED  0  // Note: can still be compiled as C++
-#endif
+*****************************************************************************/
 
 #define NEEDFUL_VERSION_MAJOR  0
 #define NEEDFUL_VERSION_MINOR  0
@@ -1166,22 +1193,32 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
         NEEDFUL_VERSION_PATCH \
     )
 
+
+/*****************************************************************************
+**
+**  PART 5: OPTIONALLY HAVE NEEDFUL_CPP_ENHANCED #undef AND re-#define MACROS
+**
+*****************************************************************************/
+
+#if !defined(NEEDFUL_CPP_ENHANCED)
+    #define NEEDFUL_CPP_ENHANCED  0  /* Note: can still be compiled as C++ */
+#endif
+
 #if !defined(NEEDFUL_NEED_USES_WRAPPER)
   #define NEEDFUL_NEED_USES_WRAPPER  NEEDFUL_CPP_ENHANCED
 #endif
-
 #if !defined(NEEDFUL_OPTION_USES_WRAPPER)
   #define NEEDFUL_OPTION_USES_WRAPPER  NEEDFUL_CPP_ENHANCED
 #endif
-
+#if !defined(NEEDFUL_STATUS_USES_WRAPPER)
+  #define NEEDFUL_STATUS_USES_WRAPPER  NEEDFUL_CPP_ENHANCED
+#endif
 #if !defined(NEEDFUL_RESULT_USES_WRAPPER)
   #define NEEDFUL_RESULT_USES_WRAPPER  NEEDFUL_CPP_ENHANCED
 #endif
-
 #if !defined(NEEDFUL_CONTRAS_USE_WRAPPER)
   #define NEEDFUL_CONTRAS_USE_WRAPPER  NEEDFUL_CPP_ENHANCED
 #endif
-
 #if !defined(NEEDFUL_CAST_CALLS_HOOKS)
   #define NEEDFUL_CAST_CALLS_HOOKS  NEEDFUL_CPP_ENHANCED
 #endif
@@ -1195,8 +1232,14 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
 
     #include "needful-enhanced/cplusplus-needfuls.hpp"
 #else
+    #if NEEDFUL_NEED_USES_WRAPPER
+        #error "NEEDFUL_NEED_USES_WRAPPER requires NEEDFUL_CPP_ENHANCED"
+    #endif
     #if NEEDFUL_OPTION_USES_WRAPPER
         #error "NEEDFUL_OPTION_USES_WRAPPER requires NEEDFUL_CPP_ENHANCED"
+    #endif
+    #if NEEDFUL_STATUS_USES_WRAPPER
+        #error "NEEDFUL_STATUS_USES_WRAPPER requires NEEDFUL_CPP_ENHANCED"
     #endif
     #if NEEDFUL_RESULT_USES_WRAPPER
         #error "NEEDFUL_RESULT_USES_WRAPPER requires NEEDFUL_CPP_ENHANCED"
@@ -1207,30 +1250,6 @@ NEEDFUL_NORETURN void Needful_Panic_Abruptly(const char* error) {
     #if NEEDFUL_CAST_CALLS_HOOKS
         #error "NEEDFUL_CAST_CALLS_HOOKS requires NEEDFUL_CPP_ENHANCED"
     #endif
-#endif
-
-
-/*****************************************************************************
-**
-** You can't do things like return C's `NULL` for an Option(T*).  So nearly
-** any Needful client will want a nullptr definition for C.
-*/
-
-#if !defined(NEEDFUL_NULLPTR_SHIM)
-  #if defined(NEEDFUL_NULLPTR_SHORTHANDS)
-    #define NEEDFUL_NULLPTR_SHIM  NEEDFUL_NULLPTR_SHORTHANDS
-  #else
-    #define NEEDFUL_NULLPTR_SHIM  NEEDFUL_DEFINE_ALL_SHORTHANDS
-  #endif
-#endif
-#if NEEDFUL_NULLPTR_SHIM
-  #ifdef __cplusplus
-    #include <cstddef>  // defines `using nullptr_t = decltype(nullptr);`
-  #else
-    #if !defined(nullptr)
-      #define nullptr  (void*)0
-    #endif
-  #endif
 #endif
 
 
